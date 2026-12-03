@@ -694,13 +694,45 @@ struct NetInfoView: View {
 
 // MARK: - Battery
 
+struct BTLevel: Hashable { let part: String, pct: Int }
+struct BTDevice: Hashable { let name: String, type: String, levels: [BTLevel] }
+
+extension Parse {
+    /// Connected Bluetooth devices that report a battery level (AirPods report left, right and case).
+    /// `accps` is `pmset -g accps`, which also has headphones that only report over the hands-free profile.
+    static func bluetooth(_ json: String, accps: String = "") -> [BTDevice] {
+        let root = try? JSONSerialization.jsonObject(with: jsonSlice(json)) as? [String: Any]
+        let list = ((root?["SPBluetoothDataType"] as? [[String: Any]])?.first?["device_connected"] as? [[String: [String: Any]]]) ?? []
+        let connected = list.flatMap { $0 }
+        var out = connected.compactMap { name, p -> BTDevice? in
+            let levels = [("Main", ""), ("Left", "Left"), ("Right", "Right"), ("Case", "Case")].compactMap { key, part -> BTLevel? in
+                guard let v = p["device_batteryLevel" + key] as? String, let n = Int(v.filter(\.isNumber)) else { return nil }
+                return BTLevel(part: part, pct: n)
+            }
+            return levels.isEmpty ? nil : BTDevice(name: name, type: p["device_minorType"] as? String ?? "Bluetooth", levels: levels)
+        }
+        // pmset prints names in Mac Roman ("Sadek’s" arrives as "Sadek�s"), so match on letters and digits only.
+        let key = { (s: String) in s.filter { $0.isASCII && ($0.isLetter || $0.isNumber) } }
+        for line in accps.split(separator: "\n") {
+            guard let m = capture(#"^\s*-(.+?) \(id=\d+\)\t(\d+)%"#, String(line)), let pct = Int(m[1]),
+                  !m[0].hasPrefix("InternalBattery"), !out.contains(where: { key($0.name) == key(m[0]) }) else { continue }
+            let match = connected.first { key($0.key) == key(m[0]) }
+            out.append(BTDevice(name: match?.key ?? m[0], type: match?.value["device_minorType"] as? String ?? "Bluetooth",
+                                levels: [BTLevel(part: "", pct: pct)]))
+        }
+        return out.sorted { $0.name < $1.name }
+    }
+}
+
 @MainActor final class BatteryModel: ObservableObject {
     @Published var info: [String: String] = [:]
     @Published var timeLeft = ""
     @Published var lowPower = false
     @Published var watts: Int?
+    @Published var devices: [BTDevice] = []
     func poll() async {
         while !Task.isCancelled {
+            devices = Parse.bluetooth(await sh("system_profiler SPBluetoothDataType -json 2>/dev/null").out, accps: await sh("pmset -g accps").out)
             let io = await sh("ioreg -rn AppleSmartBattery").out
             info = Parse.keyValues(io)
             watts = capture(#""Watts"=(\d+)"#, io).flatMap { Int($0[0]) }
@@ -718,14 +750,52 @@ struct BatteryView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
-                ScreenHeader(title: "Battery", subtitle: "Real capacity, wear and charging details.", icon: "battery.100.bolt", colors: colors)
+                ScreenHeader(title: "Battery", subtitle: "Real capacity, wear and charging details, plus your wireless devices.", icon: "battery.100.bolt", colors: colors)
                 if m.info.isEmpty { Loading("Reading battery…", colors) }
-                else if m.info["DesignCapacity"] == nil { Text("This Mac has no battery.").foregroundStyle(.secondary) }
-                else { content }
+                else {
+                    if m.info["DesignCapacity"] == nil { Text("This Mac has no battery.").foregroundStyle(.secondary) }
+                    else { content }
+                    devices
+                }
             }
             .padding(28)
         }
         .task { await m.poll() }
+    }
+
+    var devices: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Wireless Devices").font(.title3.bold()).padding(.top, 6)
+            if m.devices.isEmpty { Text("Connected Bluetooth devices that report their battery show up here.").foregroundStyle(.secondary) }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12, alignment: .top)], spacing: 12) {
+                ForEach(m.devices, id: \.self) { d in
+                    Card(title: d.name, icon: btIcon(d), color: .blue) {
+                        HStack(alignment: .top, spacing: 16) {
+                            ForEach(d.levels, id: \.self) { l in
+                                VStack(alignment: .leading) {
+                                    Text("\(l.pct)%").font(.title.bold()).foregroundStyle(l.pct <= 20 ? .red : .primary)
+                                    if !l.part.isEmpty { Text(l.part).font(.callout).foregroundStyle(.secondary) }
+                                }
+                            }
+                        }
+                        Text(d.type).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    func btIcon(_ d: BTDevice) -> String {
+        if d.name.localizedCaseInsensitiveContains("airpods") { return "airpods" }
+        switch d.type {
+        case "Headphones", "Headset": return "headphones"
+        case "Mouse": return "computermouse.fill"
+        case "Keyboard": return "keyboard.fill"
+        case "Trackpad": return "rectangle.and.hand.point.up.left.fill"
+        case "Gamepad": return "gamecontroller.fill"
+        default: return "dot.radiowaves.left.and.right"
+        }
     }
 
     var content: some View {

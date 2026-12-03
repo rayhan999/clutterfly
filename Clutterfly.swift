@@ -67,6 +67,7 @@ let tools: [Tool] = [
     Tool(id: "clean", title: "Smart Clean", icon: "sparkles", blurb: "Caches, logs, temp files and leftovers from deleted apps.", preview: ["clean", "--dry-run"], run: ["clean"]),
     Tool(id: "devcaches", title: "Dev Caches", icon: "chevron.left.forwardslash.chevron.right", blurb: ""),
     Tool(id: "docker", title: "Docker", icon: "shippingbox.circle.fill", blurb: ""),
+    Tool(id: "brew", title: "Homebrew", icon: "mug.fill", blurb: ""),
     Tool(id: "purge", title: "Project Junk", icon: "hammer.fill", blurb: "Old build folders like node_modules, target, .build.", preview: ["purge", "--dry-run"], run: ["purge", "--yes"], runLabel: "Remove Junk"),
     Tool(id: "installer", title: "Installers", icon: "shippingbox.fill", blurb: ".dmg and .pkg files you already installed.", preview: ["installer", "--dry-run"]),
     Tool(id: "largefiles", title: "Large Files", icon: "doc.badge.ellipsis", blurb: ""),
@@ -100,6 +101,7 @@ let tools: [Tool] = [
     Tool(id: "optimize", title: "Optimize", icon: "bolt.fill", blurb: "Refresh system caches, fix broken settings files, flush DNS.", preview: ["optimize", "--dry-run"], run: ["optimize"], runLabel: "Optimize Now", group: "Tools"),
     Tool(id: "protect", title: "Protected Items", icon: "lock.shield.fill", blurb: "", group: "Tools"),
     Tool(id: "touchid", title: "Touch ID", icon: "touchid", blurb: "", group: "Tools"),
+    Tool(id: "headroom", title: "Headroom", icon: "arrow.down.right.and.arrow.up.left", blurb: "", group: "Tools"),
     Tool(id: "update", title: "Update Mole", icon: "arrow.triangle.2.circlepath", blurb: "", group: "Tools"),
 ]
 
@@ -176,6 +178,22 @@ func selfTest() {
     precondition(parseSize("2.734GB") == 2.734e9 && parseSize("938kB") == 938_000 && parseSize("1.40GB+") == 1.4e9 && parseSize("0B") == 0)
     precondition(localSizes("x 0B") == "x 0B" && localSizes("1.40GB+") == bytes(1.4e9) + "+"
                  && localSizes("9 items, 2.74GB") == "9 items, " + bytes(2.74e9) && localSizes("Siri cache") == "Siri cache")
+    precondition(Brew.sizes("2048\t/opt/homebrew/Cellar/jq\nbad\n") == ["jq": 2_097_152]
+                 && Brew.names("==> Would autoremove 2 unneeded formulae:\nlibfoo\nWarning: x y\nsupabase/tap/supabase\n") == ["libfoo", "supabase/tap/supabase"])
+    let bt = #"{"SPBluetoothDataType":[{"device_connected":[{"AirPods Pro":{"device_batteryLevelLeft":"90%","device_batteryLevelRight":"85 %","device_batteryLevelCase":"40%","device_minorType":"Headphones"}},{"JBL":{"device_minorType":"Speaker"}},{"Magic Mouse":{"device_batteryLevelMain":"12%"}}]}]}"#
+    precondition(Parse.bluetooth(bt) == [BTDevice(name: "AirPods Pro", type: "Headphones", levels: [BTLevel(part: "Left", pct: 90), BTLevel(part: "Right", pct: 85), BTLevel(part: "Case", pct: 40)]),
+                                         BTDevice(name: "Magic Mouse", type: "Bluetooth", levels: [BTLevel(part: "", pct: 12)])]
+                 && Parse.bluetooth("{}").isEmpty)
+    let jbl = #"{"SPBluetoothDataType":[{"device_connected":[{"Sadek’s JBL":{"device_minorType":"Headphones"}}]}]}"#
+    let accps = " -InternalBattery-0 (id=1)\t49%; discharging\n -Sadek\u{FFFD}s JBL (id=2)\t60%; discharging present: true\n"
+    precondition(Parse.bluetooth(jbl, accps: accps) == [BTDevice(name: "Sadek’s JBL", type: "Headphones", levels: [BTLevel(part: "", pct: 60)])])
+    let hr = Headroom.lifetime(#"{"summary":{},"persistent_savings":{"schema_version":6,"lifetime":{"requests":3,"tokens_saved":1200,"compression_savings_usd":0.15,"tool_schema_savings_usd":0.05,"cache_savings_usd":9.4}}}"#)
+    precondition(hr?.requests == 3 && hr?.tokens_saved == 1200 && abs((hr?.saved ?? 0) - 0.2) < 1e-9 && Headroom.lifetime("<html>") == nil)
+    var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
+    let hist = #"{"history":[{"timestamp":"2026-11-28T10:00:00Z","total_tokens_saved":0,"compression_savings_usd":0},{"timestamp":"2026-11-28T11:00:00Z","total_tokens_saved":100,"compression_savings_usd":0.5},{"timestamp":"2026-11-29T09:00:00Z","total_tokens_saved":250,"compression_savings_usd":1.25},{"timestamp":"2026-11-29T10:00:00Z","total_tokens_saved":0,"compression_savings_usd":0},{"timestamp":"2026-11-29T11:00:00Z","total_tokens_saved":10,"compression_savings_usd":0.25}]}"#
+    let daily = Headroom.daily(Data(hist.utf8), calendar: utc)
+    let d28 = utc.date(from: DateComponents(year: 2026, month: 11, day: 28))!, d29 = utc.date(from: DateComponents(year: 2026, month: 11, day: 29))!
+    precondition(daily == [d28: DaySaving(usd: 0.5, tokens: 100), d29: DaySaving(usd: 1.0, tokens: 160)] && Headroom.daily(Data()).isEmpty)
     // Live check: the native screens can decode what the installed mo prints.
     let done = DispatchSemaphore(value: 0)
     Task.detached {
@@ -417,6 +435,8 @@ struct ContentView: View {
                 case "uninstall": UninstallView()
                 case "caffeinate": CaffeinateView()
                 case "docker": DockerView()
+                case "brew": BrewView()
+                case "headroom": HeadroomView()
                 case "devcaches": DevCachesView()
                 case "snapshots": SnapshotsView()
                 case "history": HistoryView()

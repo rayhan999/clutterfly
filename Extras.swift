@@ -3,7 +3,7 @@ import AppKit
 import Charts
 import UserNotifications
 
-// Extra screens: Docker, Dev Caches, Snapshots, History & Alerts, Protected Items,
+// Extra screens: Docker, Homebrew, Headroom, Dev Caches, Snapshots, History & Alerts, Protected Items,
 // External Drives, Touch ID, Update Mole, plus the menu bar mini-app.
 
 // MARK: - Helpers
@@ -163,6 +163,348 @@ struct DockerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             BigButton(title: "Free Up Space", icon: "sparkles", colors: [.red, .pink]) { m.confirm = true }.disabled(m.busy)
             if !m.output.isEmpty { Text(m.output).font(.headline).foregroundStyle(.green) }
+        }
+    }
+}
+
+// MARK: - Homebrew
+
+enum Brew {
+    /// `du -sk Cellar/*` lines → [package: bytes].
+    static func sizes(_ du: String) -> [String: Double] {
+        var d: [String: Double] = [:]
+        for line in du.split(separator: "\n") {
+            let p = line.split(separator: "\t", maxSplits: 1)
+            if p.count == 2, let kb = Double(p[0]) { d[(String(p[1]) as NSString).lastPathComponent] = kb * 1024 }
+        }
+        return d
+    }
+    /// `brew leaves` / `brew autoremove --dry-run` → package names, skipping "==>" headers and warnings.
+    static func names(_ s: String) -> [String] {
+        s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("==>") && !$0.contains(" ") }
+    }
+}
+
+@MainActor final class BrewModel: ObservableObject {
+    @Published var state = "loading"     // loading | missing | ok
+    @Published var sizes: [String: Double] = [:]
+    @Published var leaves: [String] = []  // installed on request; nothing depends on them
+    @Published var unused: [String] = []  // dependencies nothing needs any more
+    @Published var busy: String?
+    @Published var target: String?       // package to remove; "" = only the unused ones
+    @Published var confirm = false
+    @Published var output = ""
+
+    var total: Double { sizes.values.reduce(0, +) }
+    /// Tapped formulae are listed as "tap/name" but live in Cellar/name.
+    func size(_ name: String) -> Double { sizes[(name as NSString).lastPathComponent] ?? 0 }
+    func sum(_ names: [String]) -> Double { names.map(size).reduce(0, +) }
+    var sorted: [String] { leaves.sorted { size($0) > size($1) } }
+
+    func load() async {
+        let r = await sh("command -v brew >/dev/null || exit 127; du -sk \"$(brew --cellar)\"/* 2>/dev/null")
+        if r.status == 127 { state = "missing"; return }
+        async let l = sh("brew leaves --installed-on-request")
+        async let u = sh("brew autoremove --dry-run")
+        sizes = Brew.sizes(r.out)
+        leaves = Brew.names(await l.out)
+        unused = Brew.names(await u.out)
+        state = "ok"
+    }
+
+    func remove(_ name: String) async {
+        busy = name
+        let before = total
+        let r = await sh((name.isEmpty ? "" : "brew uninstall \(q(name)) && ") + "brew autoremove")
+        await load()
+        output = r.status == 0 ? "Freed " + bytes(max(0, before - total))
+            : r.out.split(separator: "\n").last.map(String.init) ?? "Couldn't remove \(name)."
+        busy = nil
+    }
+}
+
+struct BrewView: View {
+    @StateObject var m = BrewModel()
+    let colors: [Color] = [.orange, .yellow]
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                ScreenHeader(title: "Homebrew", subtitle: "Command-line tools you installed with brew, biggest first.", icon: "mug.fill", colors: colors)
+                switch m.state {
+                case "loading": Loading("Measuring Homebrew…", colors)
+                case "missing": ContentUnavailableView("Homebrew isn't installed", systemImage: "mug", description: Text("Nothing to clean here.")).padding(.top, 40)
+                default: content
+                }
+            }
+            .padding(28)
+        }
+        .task { await m.load() }
+        .confirmationDialog(m.target == "" ? "Remove unused packages?" : "Remove \(m.target ?? "")?", isPresented: $m.confirm, presenting: m.target) { t in
+            Button(t.isEmpty ? "Remove Unused" : "Remove", role: .destructive) { Task { await m.remove(t) } }
+        } message: { t in
+            Text(t.isEmpty ? "Runs: brew autoremove" : "Runs: brew uninstall \(t), then removes packages only it needed. You can reinstall it any time with brew install \(t).")
+        }
+    }
+
+    var content: some View {
+        VStack(spacing: 14) {
+            BigNumber(value: bytes(m.total), caption: "used by Homebrew packages", colors: colors)
+            if !m.output.isEmpty { Text(m.output).font(.headline).foregroundStyle(m.output.hasPrefix("Freed") ? .green : .red) }
+            if !m.unused.isEmpty {
+                Card(title: "No longer needed", icon: "leaf.fill", color: .green) {
+                    Text(bytes(m.sum(m.unused))).font(.title2.bold())
+                    Text("Installed for tools you've since removed: " + m.unused.joined(separator: ", ")).foregroundStyle(.secondary)
+                    Button("Remove Unused") { m.target = ""; m.confirm = true }.disabled(m.busy != nil)
+                }
+            }
+            Text("Installed by you").font(.title3.bold()).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+            let biggest = max(m.leaves.map(m.size).max() ?? 1, 1)
+            ForEach(m.sorted, id: \.self) { name in
+                HStack(spacing: 12) {
+                    IconTile(icon: "terminal.fill", colors: colors, size: 30)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(name).font(.headline)
+                        GeometryReader { g in
+                            Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(4, g.size.width * m.size(name) / biggest))
+                        }
+                        .frame(height: 6)
+                    }
+                    Text(bytes(m.size(name))).monospacedDigit().frame(width: 90, alignment: .trailing)
+                    if m.busy == name { ProgressView().controlSize(.small).frame(width: 80) }
+                    else { Button("Remove") { m.target = name; m.confirm = true }.disabled(m.busy != nil).frame(width: 80) }
+                }
+                .padding(10)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            }
+            let shared = m.sizes.count - m.leaves.count - m.unused.count
+            if shared > 0 {
+                Text("Plus \(bytes(max(0, m.total - m.sum(m.leaves) - m.sum(m.unused)))) in \(shared) packages these tools depend on. Removing a tool also removes the ones only it needed.")
+                    .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+// MARK: - Headroom (token-saving proxy for Claude Code and other AI coding tools)
+
+struct DaySaving: Equatable { var usd = 0.0, tokens = 0 }
+
+/// The lifetime totals Headroom keeps in its /stats page. Optional, so a field Headroom drops doesn't break the page.
+struct HeadroomLifetime: Decodable {
+    var requests: Int?, tokens_saved: Int?
+    var compression_savings_usd: Double?, tool_schema_savings_usd: Double?
+    /// What Headroom itself saved. Its `cache_savings_usd` is Anthropic's own prompt-cache discount,
+    /// which you get without Headroom too, so it's left out (Headroom's summary does the same).
+    var saved: Double { (compression_savings_usd ?? 0) + (tool_schema_savings_usd ?? 0) }
+}
+
+enum Headroom {
+    static let port = 8787   // ponytail: default port only; read HEADROOM_PORT if people run it elsewhere
+    static let install = "uv tool install headroom-ai --python 3.12\nheadroom deploy"
+    /// uv installs to ~/.local/bin, which a login shell's PATH may not include.
+    static let path = "export PATH=\"$HOME/.local/bin:$PATH\"; "
+
+    static let historyFile = NSHomeDirectory() + "/.headroom/proxy_savings.json"
+
+    /// Headroom's history is a list of running totals; each day gets the growth since the point before it.
+    static func daily(_ data: Data, calendar: Calendar = .current) -> [Date: DaySaving] {
+        struct P: Decodable { let timestamp: String; let total_tokens_saved: Int?; let compression_savings_usd: Double?; let tool_schema_savings_usd: Double? }
+        struct F: Decodable { let history: [P] }
+        guard let h = try? JSONDecoder().decode(F.self, from: data).history, var prev = h.first else { return [:] }
+        func usd(_ p: P) -> Double { (p.compression_savings_usd ?? 0) + (p.tool_schema_savings_usd ?? 0) }
+        let iso = ISO8601DateFormatter()
+        var out: [Date: DaySaving] = [:]
+        for p in h {   // starts from the first point, so history Headroom trimmed doesn't count as one big day
+            guard let t = iso.date(from: p.timestamp) else { continue }
+            let d = calendar.startOfDay(for: t)
+            out[d, default: DaySaving()].usd += max(0, usd(p) - usd(prev))   // max: a reset counter isn't negative savings
+            out[d, default: DaySaving()].tokens += max(0, (p.total_tokens_saved ?? 0) - (prev.total_tokens_saved ?? 0))
+            prev = p
+        }
+        return out
+    }
+
+    static func lifetime(_ stats: String) -> HeadroomLifetime? {
+        struct P: Decodable { let lifetime: HeadroomLifetime }
+        struct S: Decodable { let persistent_savings: P }
+        return (try? JSONDecoder().decode(S.self, from: jsonSlice(stats)))?.persistent_savings.lifetime
+    }
+}
+
+@MainActor final class HeadroomModel: ObservableObject {
+    @Published var state = "loading"     // loading | missing | stopped | ok
+    @Published var life = HeadroomLifetime()
+    @Published var version = ""
+    @Published var days: [Date: DaySaving] = [:]
+    @Published var busy = false
+    @Published var output = ""
+
+    func load() async {
+        let r = await sh(Headroom.path + "command -v headroom >/dev/null || exit 127; curl -s -m 3 http://127.0.0.1:\(Headroom.port)/stats")
+        if r.status == 127 { state = "missing"; return }
+        guard let l = Headroom.lifetime(r.out) else { state = "stopped"; return }
+        life = l
+        days = Headroom.daily((try? Data(contentsOf: URL(fileURLWithPath: Headroom.historyFile))) ?? Data())
+        version = capture(#""version":"([^"]+)""#, await sh("curl -s -m 3 http://127.0.0.1:\(Headroom.port)/health").out)?[0] ?? ""
+        state = "ok"
+    }
+
+    func run(_ cmd: String) async {
+        busy = true; output = ""
+        let r = await sh(Headroom.path + cmd)
+        if r.status != 0 { output = r.out.split(separator: "\n").last.map(String.init) ?? "Failed." }
+        try? await Task.sleep(nanoseconds: 2_000_000_000)   // give the proxy a moment to come up
+        await load()
+        busy = false
+    }
+}
+
+struct HeadroomView: View {
+    @StateObject var m = HeadroomModel()
+    let colors: [Color] = [.yellow, .orange]
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                ScreenHeader(title: "Headroom", subtitle: "Shrinks what Claude Code and other AI coding tools send, so you use fewer tokens.", icon: "arrow.down.right.and.arrow.up.left", colors: colors)
+                switch m.state {
+                case "loading": Loading("Asking Headroom…", colors)
+                case "missing": missing
+                case "stopped":
+                    VStack(spacing: 14) {
+                        Text("Headroom's proxy isn't running.").font(.title2.bold())
+                        Text("Your AI tools can't reach the internet through it until it's back.").foregroundStyle(.secondary)
+                        HStack {
+                            BigButton(title: "Start Headroom", icon: "play.fill", colors: colors) { Task { await m.run("headroom install start") } }
+                            BigButton(title: "Check Again", icon: "arrow.clockwise", colors: [.indigo, .purple]) { Task { await m.load() } }
+                        }
+                        .disabled(m.busy)
+                    }
+                    .padding(.top, 30)
+                default: content
+                }
+                if m.busy { ProgressView().controlSize(.small) }
+                if !m.output.isEmpty { Text(m.output).foregroundStyle(.red).textSelection(.enabled) }
+            }
+            .padding(28)
+        }
+        .task { await m.load() }
+    }
+
+    var content: some View {
+        VStack(spacing: 18) {
+            BigNumber(value: (m.life.tokens_saved ?? 0).formatted(), caption: "tokens saved so far", colors: colors)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12, alignment: .top)], spacing: 12) {
+                Card(title: "Proxy", icon: "checkmark.circle.fill", color: .green) {
+                    Text("Running").font(.title.bold())
+                    Text("Version \(m.version) · port \(String(Headroom.port))").font(.callout).foregroundStyle(.secondary)
+                }
+                Card(title: "Requests", icon: "arrow.left.arrow.right", color: .orange) {
+                    Text((m.life.requests ?? 0).formatted()).font(.title.bold())
+                    Text("sent through Headroom").font(.callout).foregroundStyle(.secondary)
+                }
+                Card(title: "Money Saved", icon: "dollarsign.circle.fill", color: .yellow) {
+                    Text(m.life.saved.formatted(.currency(code: "USD"))).font(.title.bold())
+                    Text("at API prices").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            SavingsHeatmap(days: m.days)
+            if (m.life.requests ?? 0) == 0 {
+                Text("Nothing yet. Tools start using Headroom in sessions opened after it was set up.").foregroundStyle(.secondary)
+            }
+            HStack {
+                BigButton(title: "Open Dashboard", icon: "chart.bar.fill", colors: colors) { Task { _ = await sh(Headroom.path + "headroom dashboard") } }
+                BigButton(title: "Restart", icon: "arrow.clockwise", colors: [.indigo, .purple]) { Task { await m.run("headroom install restart") } }
+            }
+            .disabled(m.busy)
+        }
+    }
+
+    var missing: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Headroom isn't installed").font(.title2.bold())
+            Text("Headroom is a free, open-source tool that compresses what Claude Code, Codex, Cursor and similar tools send to the AI, so the same work uses fewer tokens. Clutterfly doesn't install it for you, because setting it up changes your AI tools' settings.")
+                .foregroundStyle(.secondary)
+            Text("To install it yourself, you need uv (brew install uv). Then run these in Terminal:").foregroundStyle(.secondary)
+            outputBox(Headroom.install)
+            HStack {
+                Button("Copy Commands") { copy(Headroom.install) }
+                Link("About Headroom", destination: URL(string: "https://github.com/headroomlabs-ai/headroom")!)
+                Spacer()
+                Button("Check Again") { Task { await m.load() } }
+            }
+        }
+        .frame(maxWidth: 640, alignment: .leading)
+        .padding(.top, 20)
+    }
+}
+
+/// A year of daily savings in GitHub's contribution-graph layout: a column per week, a row per weekday.
+struct SavingsHeatmap: View {
+    let days: [Date: DaySaving]
+    let weeks = 53
+    let cal = Calendar.current
+
+    var body: some View {
+        let today = cal.startOfDay(for: Date())
+        let start = cal.date(byAdding: .weekOfYear, value: -(weeks - 1), to: cal.dateInterval(of: .weekOfYear, for: today)!.start)!
+        let peak = max(days.values.map(\.usd).max() ?? 0, 0.000001)
+        let year = days.filter { $0.key >= start }.values.map(\.usd).reduce(0, +)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Saved per Day").font(.title3.bold())
+                Spacer()
+                Text(year.formatted(.currency(code: "USD")) + " in the last year").foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 3) {
+                    VStack(alignment: .trailing, spacing: 3) {   // weekday labels
+                        Text(" ").font(.caption2).frame(height: 14)
+                        ForEach(0..<7, id: \.self) { d in
+                            Text(d % 2 == 1 ? cal.shortWeekdaySymbols[(cal.firstWeekday - 1 + d) % 7] : "")
+                                .font(.caption2).foregroundStyle(.secondary).frame(height: 12)
+                        }
+                    }
+                    ForEach(0..<weeks, id: \.self) { w in
+                        let first = cal.date(byAdding: .day, value: w * 7, to: start)!
+                        VStack(spacing: 3) {
+                            Text(cal.component(.day, from: first) <= 7 ? first.formatted(.dateTime.month(.abbreviated)) : " ")
+                                .font(.caption2).foregroundStyle(.secondary).fixedSize().frame(width: 12, height: 14, alignment: .leading)
+                            ForEach(0..<7, id: \.self) { d in
+                                let day = cal.date(byAdding: .day, value: d, to: first)!
+                                cell(day > today ? nil : days[day] ?? DaySaving(), day: day, peak: peak)
+                            }
+                        }
+                    }
+                }
+                .padding(.trailing, 4)
+            }
+            .defaultScrollAnchor(.trailing)
+            HStack(spacing: 3) {
+                Spacer()
+                Text("Less").font(.caption2).foregroundStyle(.secondary)
+                ForEach([0.0, 0.2, 0.4, 0.7, 1.0], id: \.self) { v in RoundedRectangle(cornerRadius: 2).fill(shade(v)).frame(width: 12, height: 12) }
+                Text("More").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    func shade(_ ratio: Double) -> Color {
+        ratio <= 0 ? .white.opacity(0.07) : .orange.opacity(ratio < 0.25 ? 0.35 : ratio < 0.5 ? 0.55 : ratio < 0.75 ? 0.8 : 1)
+    }
+
+    /// nil = a day still to come this week: drawn empty.
+    @ViewBuilder func cell(_ s: DaySaving?, day: Date, peak: Double) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 2)
+        if let s {
+            shape.fill(shade(s.usd / peak)).frame(width: 12, height: 12)
+                .help(day.formatted(date: .abbreviated, time: .omitted) + ": " + s.usd.formatted(.currency(code: "USD"))
+                      + " saved · " + s.tokens.formatted(.number.notation(.compactName)) + " tokens")
+        } else {
+            Color.clear.frame(width: 12, height: 12)
         }
     }
 }
